@@ -105,6 +105,7 @@ const SITE_SUPERS = {
   "Creekside Dialysis":   "",
   "Moncks Corner":        "",
   "Brookhaven":           "",
+  "Buckhead" :            "",
 };
 const DELIVERY_PHOTO_FOLDER_NAME = 'Jobsite Deliveries';
 /* ================== END CONFIG ===================== */
