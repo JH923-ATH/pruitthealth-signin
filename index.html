@@ -276,6 +276,104 @@ function banner(msg) {
   main.prepend(b);
 }
 
+/* One tap sign out. After a jobsite sign in the phone remembers who signed
+   in (name, company, trade, project, time) in localStorage, for today only.
+   The next time the app opens that day it starts on a "Welcome back" screen
+   with one big Sign out button per remembered person (a foreman may sign in
+   a whole crew from one phone) instead of the project picker. Deliveries are
+   never remembered, since drivers do not sign out. Nothing here is trusted by
+   the server: it only saves taps, and the roster check below drops anyone the
+   Sheet no longer shows as on site. If storage is unavailable (private
+   browsing, a different phone) the tap your name list still works. */
+const REMEMBER_KEY = 'phcsSignInsV1';
+const personKey = r => String(r.name).trim().toLowerCase() + '|' +
+  String(r.company).trim().toLowerCase() + '|' + String(r.site);
+
+function loadRemembered() {
+  try {
+    const list = JSON.parse(localStorage.getItem(REMEMBER_KEY) || '[]');
+    if (!Array.isArray(list)) return [];
+    const today = todayStr();
+    return list.filter(r => r && r.date === today && r.name && r.site);
+  } catch (e) { return []; }
+}
+
+function saveRemembered(list) {
+  try { localStorage.setItem(REMEMBER_KEY, JSON.stringify(list)); } catch (e) {}
+}
+
+function rememberSignIn(p) {
+  const rec = {
+    name: p.name, company: p.company, trade: p.trade, site: p.site,
+    date: todayStr(),
+    time: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  };
+  const list = loadRemembered().filter(r => personKey(r) !== personKey(rec));
+  list.push(rec);
+  saveRemembered(list);
+}
+
+function forgetSignIn(p) {
+  saveRemembered(loadRemembered().filter(r => personKey(r) !== personKey(p)));
+}
+
+/* Ask the server who is still on site and forget anyone who is not (signed
+   out from another phone, or a sign in that never reached the Sheet). A
+   failed lookup changes nothing, so a weak signal never hides the button. */
+async function pruneRemembered() {
+  const list = loadRemembered();
+  const sites = [...new Set(list.map(r => r.site))];
+  let changed = false;
+  await Promise.all(sites.map(async s => {
+    try {
+      const u = APP_URL + (APP_URL.includes('?') ? '&' : '?') + 'site=' + encodeURIComponent(s);
+      const res = await fetch(u);
+      if (!res.ok) return;
+      const open = await res.json();
+      if (!Array.isArray(open)) return;
+      const onSite = new Set(open.map(o => personKey({ name: o.Name, company: o.Company, site: s })));
+      list.filter(r => r.site === s && !onSite.has(personKey(r)))
+          .forEach(r => { forgetSignIn(r); changed = true; });
+    } catch (e) {}
+  }));
+  return changed;
+}
+
+let welcomeShown = 0;   // bumps on every render, so a late roster check can tell the screen moved on
+function viewWelcomeBack() {
+  const list = loadRemembered();
+  if (!list.length) { viewLanding(); return; }
+  site = null;
+  const one = list.length === 1;
+  render(`
+    <div class="stack">
+      <div class="card">
+        <p class="lab">Welcome back</p>
+        ${list.map((r, i) => `
+          <p style="margin:10px 0 8px;font-size:17px;font-weight:800;color:var(--ph-dark)">${esc(r.name)}</p>
+          <p style="margin:0 0 12px">Signed in at ${esc(r.site)}${r.time ? ' at ' + esc(r.time) : ''}</p>
+          <button class="btn btn-red" data-i="${i}">${one ? 'Sign out' : 'Sign out ' + esc(r.name)}</button>
+        `).join('<hr style="border:0;border-top:1px solid var(--ph-line);margin:18px 0 8px">')}
+      </div>
+      <button class="btn btn-ghost" id="bElse">Do something else</button>
+    </div>`, one ? 'Ready to sign out?' : 'Who is signing out?');
+  const mine = ++welcomeShown;
+  main.querySelectorAll('button[data-i]').forEach(b => {
+    b.onclick = async () => {
+      const r = list[Number(b.dataset.i)];
+      b.disabled = true; b.textContent = 'Signing out…';
+      site = r.site;
+      await submit({ action: 'Out', name: r.name, company: r.company, trade: r.trade || 'Not given', site: r.site },
+        'You are signed out. Get home safe.', null, null, viewWelcomeBack);
+      if (b.isConnected) { b.disabled = false; b.textContent = one ? 'Sign out' : 'Sign out ' + r.name; }
+    };
+  });
+  document.getElementById('bElse').onclick = () => { welcomeShown++; viewLanding(); };
+  if (configured()) pruneRemembered().then(changed => {
+    if (changed && mine === welcomeShown && document.getElementById('bElse')) viewWelcomeBack();
+  });
+}
+
 /* Project is picked once, up front, then shared by all three flows below
    (jobsite, delivery, meeting) so nobody re-selects it mid-flow. */
 function viewLanding() {
@@ -289,8 +387,11 @@ function viewLanding() {
             ${SITES.map(s => `<option>${esc(s)}</option>`).join('')}
           </select></label>
       </div>
+      ${loadRemembered().length ? '<button class="btn btn-red" id="bQuickOut">Sign out</button>' : ''}
       ${STAFF ? '<button class="btn btn-ghost" id="bShowQr">Show sign in QR code</button>' : ''}
     </div>`, 'Select your project');
+  const quickOut = document.getElementById('bQuickOut');
+  if (quickOut) quickOut.onclick = viewWelcomeBack;
   if (!configured()) banner('Setup incomplete: the Apps Script URL has not been pasted into this file yet. See SETUP_GUIDE.md.');
   document.getElementById('fSite').onchange = (e) => {
     if (!e.target.value) return;
@@ -984,6 +1085,10 @@ async function submit(payload, doneText, btnId, busyText, afterView) {
     // No response body available in no-cors, so viewDone gets an empty object
     // and simply omits the "Detected PO" flash. The PO still appears in the
     // notification email and the Sheet.
+    // Remember jobsite sign ins on this phone for the one tap sign out, and
+    // forget them again on any sign out (one tap or the tap your name list).
+    if (payload.action === 'In' && payload.trade !== 'Delivery') rememberSignIn(payload);
+    if (payload.action === 'Out') forgetSignIn(payload);
     viewDone(doneText, {}, afterView);
   } catch (e) {
     banner('Could not save (' + e.message + '). Check your signal and try again.');
@@ -1013,7 +1118,8 @@ function viewDone(msg, serverOut, afterView) {
   document.getElementById('bDone').onclick = afterView || viewLanding;
 }
 
-viewLanding();
+// Anyone this phone signed in earlier today starts on the one tap sign out.
+viewWelcomeBack();
 </script>
 </body>
 </html>
